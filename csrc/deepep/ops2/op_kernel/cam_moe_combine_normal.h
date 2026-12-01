@@ -45,6 +45,12 @@ public:
 
 private:
     __aicore__ inline void InitMagic();
+    bool flrRequested_{false}, flrEnabled_{false};
+    TBuf<> flrRowsBuf_, flrWtBuf_;
+    __aicore__ inline void FlrSend();
+    __aicore__ inline void FlrReceive();
+    __aicore__ inline void FlrWait(uint32_t tokenIndex, uint32_t distinct);
+    __aicore__ inline void FlrToken(uint32_t tokenIndex, uint32_t startTokenIndex);
     __aicore__ inline void InitGlobalBuffer(GM_ADDR recvX, GM_ADDR tokenSrcInfo, GM_ADDR epRecvCount,
                                             GM_ADDR topkWeights, GM_ADDR tokenIdx, GM_ADDR XOut,
                                             GM_ADDR sendCostStatsOut);
@@ -206,6 +212,18 @@ __aicore__ inline void CamMoeCombineNormal<TemplateMC2TypeFunc>::Init(GM_ADDR re
     epRankId_ = tilingData.camMoeCombineNormalInfo.epRankId;
     isEnableDiagnose_ = tilingData.camMoeCombineNormalInfo.isEnableDiagnose;
     totalWinSize_ = tilingData.camMoeCombineNormalInfo.totalWinSize;
+    // The private host checks all dimensions, dtypes and 131072-word view first.
+    // Regular stock triples and decode are never interpreted as FLR1 metadata.
+    flrRequested_ = tilingData.camMoeCombineNormalInfo.perRoundTokens == 0x46520400U;
+    if (flrRequested_) {
+#if (ORIG_DTYPE_RECV_X == DT_BF16)
+        flrEnabled_ = axisBS_==1024U && axisH_==4096U && axisK_==8U &&
+            epWorldSize_==8U && moeExpertNum_==288U && moeExpertPerRankNum_==36U &&
+            aivNum_==48U && tilingData.camMoeCombineNormalInfo.maxRound==1U &&
+            tilingData.camMoeCombineNormalInfo.realMaxBs==1024U;
+#endif
+        isEnableDiagnose_=false;  // never access a diagnostic output on a private call
+    }
     InitMagic();
     InitGlobalBuffer(recvX, tokenSrcInfo, epRecvCount, topkWeights, tokenIdx, XOut, sendCostStatsOut);
     InitBuffLen();
@@ -436,11 +454,228 @@ __aicore__ inline void CamMoeCombineNormal<TemplateMC2TypeFunc>::ReadBufferFromR
 }
 
 template <TemplateMC2TypeClass>
+__aicore__ inline void CamMoeCombineNormal<TemplateMC2TypeFunc>::FlrWait(uint32_t tokenIndex,
+                                                                              uint32_t tempValidCount)
+{
+    uint32_t calCount = axisK_ * FLOAT_NUM_PER_ALIGN;
+    GM_ADDR stateGM = GetStateAddrByRankId(epRankId_) + tokenIndex * axisK_ * UB_32_ALIGN;  // 计算地址偏移
+    GlobalTensor<float> stateGMTensor;
+    stateGMTensor.SetGlobalBuffer((__gm__ float *)stateGM);
+    float current = (float)0.0;
+    float target = (float)1.0 * tempValidCount * FLOAT_NUM_PER_ALIGN;
+    SumParams sumPerKParams{1, calCount, calCount};
+    LocalTensor<float> stateTensorLocal = stateBuf_.Get<float>();
+    LocalTensor<float> tempStateTensorLocal = tempStateBuf_.Get<float>();
+    while (current != target) {
+        SyncFunc<AscendC::HardEvent::S_MTE2>();
+        DataCopy<float>(stateTensorLocal, stateGMTensor, calCount);
+        SyncFunc<AscendC::HardEvent::MTE2_V>();
+        Sum(tempStateTensorLocal, stateTensorLocal, sumPerKParams);
+        SyncFunc<AscendC::HardEvent::V_S>();
+        current = tempStateTensorLocal(0);
+    }
+    SyncFunc<AscendC::HardEvent::S_V>();
+    Duplicate<float>(tempStateTensorLocal, (float)0.0, calCount);
+    SyncFunc<AscendC::HardEvent::V_MTE3>();
+    DataCopy<float>(stateGMTensor, tempStateTensorLocal, calCount);
+}
+
+template <TemplateMC2TypeClass>
+__aicore__ inline void CamMoeCombineNormal<TemplateMC2TypeFunc>::FlrReceive()
+{
+    if (axisBS_ == 0U) {
+        return;
+    }
+    uint32_t tokenPerBlock = 0U, startTokenIndex = 0U, endTokenIndex = 0U;
+    SplitCoreCal(axisBS_, tokenPerBlock, startTokenIndex, endTokenIndex);
+
+    if (tokenPerBlock == 0U) {
+        return;
+    }
+
+    tokenIdx32AlignLen_ = Ceil(tokenPerBlock * axisK_ * sizeof(int32_t), UB_32_ALIGN) * UB_32_ALIGN;
+
+    tpipe_->Reset();
+    tpipe_->InitBuffer(xOutBuf_, h32AlignRecvXLen_);
+    tpipe_->InitBuffer(tokenFloatBuf_, h32AlignFloatLen_);
+    tpipe_->InitBuffer(weightedMulBuf_, h256AlignFloatLen_);
+    tpipe_->InitBuffer(sumFloatBuf_, h32AlignFloatLen_);
+    tpipe_->InitBuffer(weightedSumQueue_, DOUBLE_BUFFER, h32AlignRecvXLen_);
+    tpipe_->InitBuffer(stateBuf_, (axisK_)*UB_32_ALIGN);
+    tpipe_->InitBuffer(tempStateBuf_, (axisK_)*UB_32_ALIGN);
+    tpipe_->InitBuffer(topkWeightsBuf_, tokenPerBlock * axisK_ * sizeof(float));
+    tpipe_->InitBuffer(tokenIdxBuf_, tokenIdx32AlignLen_);
+
+    LocalTensor<float> topkWeightsLocal = topkWeightsBuf_.Get<float>();
+    LocalTensor<int32_t> tokenIdxLocal = tokenIdxBuf_.Get<int32_t>();
+    const DataCopyExtParams bskParams{1U, static_cast<uint32_t>(tokenPerBlock * axisK_ * sizeof(float)), 0U, 0U, 0U};
+    const DataCopyExtParams tokenIdxParams{1U, tokenIdx32AlignLen_, 0U, 0U, 0U};
+    const DataCopyPadExtParams<float> copyPadFloatParams{false, 0U, 0U, 0U};
+    const DataCopyPadExtParams<int32_t> copyPadIntParams{false, 0U, 0U, 0U};
+    DataCopyPad(topkWeightsLocal, topkWeightsGM_[startTokenIndex * axisK_], bskParams, copyPadFloatParams);
+    DataCopyPad(tokenIdxLocal, tokenIdxGM_[startTokenIndex * axisK_], tokenIdxParams, copyPadIntParams);
+    SyncFunc<AscendC::HardEvent::MTE2_S>();
+
+    for (uint32_t tokenIndex = startTokenIndex; tokenIndex < endTokenIndex; tokenIndex++) {
+        FlrToken(tokenIndex, startTokenIndex);
+    }
+}
+
+// Private single-round FLR1: each AIV owns whole source tokens, not expert slots.
+// The two device-resident planes were written by the same Dispatch as these GMM results.
+template <TemplateMC2TypeClass>
+__aicore__ inline void CamMoeCombineNormal<TemplateMC2TypeFunc>::FlrSend()
+{
+    if (selfSendCnt_ == 0U) {
+        return;  // This rank must still run FlrReceive for its own tokens.
+    }
+    uint32_t n, begin, end;
+    SplitCoreCal(axisBS_, n, begin, end);
+    tpipe_->Reset();
+    tpipe_->InitBuffer(flrRowsBuf_, n * 8U * sizeof(int32_t));
+    tpipe_->InitBuffer(flrWtBuf_, n * 8U * sizeof(float));
+    tpipe_->InitBuffer(localCopyQueue_, DOUBLE_BUFFER, h32AlignRecvXLen_);
+    tpipe_->InitBuffer(weightedSumQueue_, DOUBLE_BUFFER, h32AlignRecvXLen_);
+    tpipe_->InitBuffer(xOutBuf_, h32AlignRecvXLen_);
+    tpipe_->InitBuffer(tokenFloatBuf_, h32AlignFloatLen_);
+    tpipe_->InitBuffer(weightedMulBuf_, h256AlignFloatLen_);
+    tpipe_->InitBuffer(sumFloatBuf_, h32AlignFloatLen_);
+    tpipe_->InitBuffer(stateBuf_, UB_32_ALIGN);
+    LocalTensor<uint32_t> ready = stateBuf_.Get<uint32_t>();
+    Duplicate<uint32_t>(ready, 0x3F800000U, FLOAT_NUM_PER_ALIGN);
+    SyncFunc<HardEvent::V_MTE3>();
+    LocalTensor<SrcInfoType> rows = flrRowsBuf_.Get<SrcInfoType>();
+    LocalTensor<SrcInfoType> wtBits = flrWtBuf_.Get<SrcInfoType>();
+    LocalTensor<float> weights = wtBits.template ReinterpretCast<float>();
+    LocalTensor<float> converted = tokenFloatBuf_.Get<float>();
+    LocalTensor<float> weighted = weightedMulBuf_.Get<float>();
+    LocalTensor<float> partial = sumFloatBuf_.Get<float>();
+    LocalTensor<XType> bf = xOutBuf_.Get<XType>();
+    const DataCopyExtParams rowCopy{1U,hRecvXTypeLen_,0U,0U,0U};
+    const DataCopyPadExtParams<RecvXType> rowPad{false,0U,0U,0U};
+    for (uint32_t turn = 0; turn != 8U; ++turn) {
+        const uint32_t s = (epRankId_ + coreIdx_ + turn) & 7U;
+        const uint32_t base = (s*1024U + begin)*8U;
+        SyncFunc<HardEvent::S_MTE2>();
+        DataCopy(rows, tokenSrcInfoGM_[base], n*8U);
+        DataCopy(wtBits, tokenSrcInfoGM_[65536U+base], n*8U);
+        SyncFunc<HardEvent::MTE2_S>();
+        for (uint32_t t = begin; t != end; ++t) {
+            const uint32_t loc = (t-begin)*8U;
+            uint32_t live = 0U, phys[8], slot[8];
+            for (uint32_t k=0; k!=8U; ++k) {
+                const int32_t r = rows.GetValue(loc+k);
+                if (r >= 0) {
+                    phys[live] = static_cast<uint32_t>(r);
+                    slot[live++] = k;
+                }
+            }
+            if (live == 0U) continue;
+            const uint32_t leader = slot[0];
+            if (live == 1U) {
+                // No extra BF16 rounding for a singleton: owner applies its weight.
+                CopyBufferToShare(s,t,leader,phys[0]);
+            } else {
+                Duplicate<float>(partial, 0.0f, axisH_);
+                PipeBarrier<PIPE_V>();
+                for (uint32_t j=0; j!=live; ++j) {
+                    LocalTensor<RecvXType> in = weightedSumQueue_.template AllocTensor<RecvXType>();
+                    DataCopyPad(in, recvXGM_[phys[j]*axisH_], rowCopy, rowPad);
+                    weightedSumQueue_.EnQue(in);
+                    in = weightedSumQueue_.template DeQue<RecvXType>();
+                    Cast(converted, in, RoundMode::CAST_NONE, axisH_);
+                    PipeBarrier<PIPE_V>();
+                    Muls(weighted, converted, weights.GetValue(loc+slot[j]), axisH_);
+                    PipeBarrier<PIPE_V>();
+                    Add(partial, partial, weighted, axisH_);
+                    PipeBarrier<PIPE_V>();
+                    weightedSumQueue_.template FreeTensor<RecvXType>(in);
+                }
+                Cast(bf, partial, RoundMode::CAST_RINT, axisH_);
+                SyncFunc<HardEvent::V_MTE3>();
+                GlobalTensor<XType> dst;
+                dst.SetGlobalBuffer((__gm__ XType*)(GetBufferAddrByRankId(s) +
+                    static_cast<uint64_t>(t*8U+leader)*h512AlignRecvXLen_));
+                DataCopyPad(dst,bf,rowCopy);
+            }
+            // Retain the stock payload-before-ready ordering. Each flag has one writer.
+            PipeBarrier<PIPE_ALL>();
+            SetStatusBySrcInfo(s,t,leader);
+        }
+    }
+    PipeBarrier<PIPE_ALL>();
+    SyncFunc<HardEvent::MTE3_S>();
+}
+
+template <TemplateMC2TypeClass>
+__aicore__ inline void CamMoeCombineNormal<TemplateMC2TypeFunc>::FlrToken(uint32_t t, uint32_t first)
+{
+    LocalTensor<int32_t> ids = tokenIdxBuf_.Get<int32_t>();
+    LocalTensor<float> weights = topkWeightsBuf_.Get<float>();
+    const uint32_t off = (t-first)*8U;
+    uint32_t seen=0U, multi=0U, leaderMask=0U, distinct=0U, peerBit[8];
+    for (uint32_t k=0; k!=8U; ++k) {
+        const uint32_t e = static_cast<uint32_t>(ids.GetValue(off+k));
+        if (e>=288U) continue;
+        const uint32_t b = 1U << (e/36U);
+        if (seen & b) { multi |= b; continue; }
+        seen |= b;
+        leaderMask |= 1U<<k;
+        peerBit[k] = b;
+        ++distinct;
+    }
+    FlrWait(t,distinct);
+    SyncFunc<HardEvent::MTE3_V>();  // completed state clear before scratch reuse
+    LocalTensor<float> converted=tokenFloatBuf_.Get<float>();
+    LocalTensor<float> weighted=weightedMulBuf_.Get<float>();
+    LocalTensor<float> sum=sumFloatBuf_.Get<float>();
+    LocalTensor<XType> out=xOutBuf_.Get<XType>();
+    Duplicate(sum,0.0f,axisH_);
+    PipeBarrier<PIPE_V>();
+    const DataCopyExtParams cp{1U,hRecvXTypeLen_,0U,0U,0U};
+    const DataCopyPadExtParams<XType> pad{false,0U,0U,0U};
+    for (uint32_t k=0; k!=8U; ++k) {
+        if (!(leaderMask & (1U<<k))) continue;
+        GlobalTensor<XType> slotGM;
+        slotGM.SetGlobalBuffer((__gm__ XType*)(localRankGM_+
+            static_cast<uint64_t>(t*8U+k)*h512AlignRecvXLen_));
+        LocalTensor<XType> in=weightedSumQueue_.template AllocTensor<XType>();
+        DataCopyPad(in,slotGM,cp,pad);
+        weightedSumQueue_.EnQue(in);
+        in=weightedSumQueue_.template DeQue<XType>();
+        Cast(converted,in,RoundMode::CAST_NONE,axisH_);
+        PipeBarrier<PIPE_V>();
+        if (multi & peerBit[k]) {
+            Add(sum,sum,converted,axisH_);  // already weighted in FP32 by the expert card
+        } else {
+            Muls(weighted,converted,weights.GetValue(off+k),axisH_);
+            PipeBarrier<PIPE_V>();
+            Add(sum,sum,weighted,axisH_);
+        }
+        PipeBarrier<PIPE_V>();
+        weightedSumQueue_.template FreeTensor<XType>(in);
+    }
+    Cast(out,sum,RoundMode::CAST_RINT,axisH_);
+    SyncFunc<HardEvent::V_MTE3>();
+    DataCopyPad(xOutGlobal_[t*axisH_],out,cp);
+    // The same UB output is reused on this AIV for the following source token.
+    SyncFunc<HardEvent::MTE3_V>();
+}
+
+
+template <TemplateMC2TypeClass>
 __aicore__ inline void CamMoeCombineNormal<TemplateMC2TypeFunc>::Process()
 {
     if ASCEND_IS_AIV {  // 全aiv处理
-        CopyBufferToShareAndSetStatus();
-        ReadBufferFromRemote();
+        if (flrRequested_) {
+            if (flrEnabled_) {
+                FlrSend();
+                FlrReceive();
+            }
+        } else {
+            CopyBufferToShareAndSetStatus();
+            ReadBufferFromRemote();
+        }
     }
     hccl_.Finalize();
 }

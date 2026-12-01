@@ -1,3 +1,4 @@
+#define SGL_DEEPEP_EXPERIMENTAL_RANK_DEDUP 1
 #include "kernel_operator.h"
 #include "cam_moe_dispatch_normal_tiling.h"
 #include "cam_moe_dispatch_normal.h"

@@ -41,6 +41,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
              py::arg("x"), py::arg("ids"))
         .def("intranode_dispatch_decode", &deep_ep::Buffer::intranode_dispatch_decode,
              py::arg("x"), py::arg("topk_idx"))
+        .def("intranode_dispatch_device_counts_flr1", &deep_ep::Buffer::intranode_dispatch_device_counts_flr1,
+             py::arg("x"), py::arg("topk_idx"), py::arg("num_tokens_per_expert"),
+             py::arg("max_tokens_per_rank"), py::arg("slot_weights"), py::arg("send_token_indices") = py::none())
         .def("intranode_dispatch_device_counts", &deep_ep::Buffer::intranode_dispatch_device_counts,
              py::arg("x"), py::arg("topk_idx"), py::arg("num_tokens_per_expert"),
              py::arg("max_tokens_per_rank"), py::arg("send_token_indices") = py::none())

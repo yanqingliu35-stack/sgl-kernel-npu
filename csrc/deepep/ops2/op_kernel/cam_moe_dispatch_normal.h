@@ -180,6 +180,9 @@ private:
     __gm__ HcclOpResParam *winContext_[COMM_NUM]{nullptr, nullptr};
 
     DataCopyExtParams hCommuCopyOutParams;
+#ifdef SGL_DEEPEP_EXPERIMENTAL_RANK_DEDUP
+#include "cam_moe_dispatch_rank_dedup.inl"
+#endif
 };
 
 template <CamTypeClass>
@@ -204,6 +207,10 @@ __aicore__ inline void CamMoeDispatchNormal<CamTypeFunc>::Init(
     globalBatchSize = tilingData.camMoeDispatchNormalInfo.globalBs;
     round = tilingData.camMoeDispatchNormalInfo.round;
     perRoundTokens = tilingData.camMoeDispatchNormalInfo.perRoundTokens;
+#ifdef SGL_DEEPEP_EXPERIMENTAL_RANK_DEDUP
+    flr1Requested_ = (perRoundTokens == 0x46520400U);
+    if (flr1Requested_) perRoundTokens = 1024U;
+#endif
     h = tilingData.camMoeDispatchNormalInfo.h;
     topK = tilingData.camMoeDispatchNormalInfo.k;
     blockNum = tilingData.camMoeDispatchNormalInfo.aivNum;
@@ -748,6 +755,29 @@ __aicore__ inline void CamMoeDispatchNormal<CamTypeFunc>::Process()
     if ASCEND_IS_AIV {
         uint32_t realRound = (realMaxBatchSize + perRoundTokens - 1) / perRoundTokens;
         while (roundIndex < realRound) {
+#ifdef SGL_DEEPEP_EXPERIMENTAL_RANK_DEDUP
+            if constexpr (DynamicQuant) {
+                // All peers must choose the same wire format, including peers with no input.
+                // Only use collective constants here, never the local batchSize.
+                if (epRankSize == 8 && moeExpertNum == 288 && h == 4096 && topK == 8 &&
+                    round == 1 && realMaxBatchSize >= 16 && realMaxBatchSize <= 1024 &&
+                    realMaxBatchSize <= perRoundTokens && !isEnableDiagnose) {
+                    if (flr1Requested_) {
+                        Flr1Publish();
+                        SetStatus();
+                        WaitStatus();
+                        Flr1Expand();
+                    } else {
+                        RankDedupPublish();
+                        SetStatus();
+                        WaitStatus();
+                        RankDedupExpand();
+                    }
+                    ++roundIndex;
+                    continue;
+                }
+            }
+#endif
             InputToShare();
             SetStatus();
             WaitStatus();

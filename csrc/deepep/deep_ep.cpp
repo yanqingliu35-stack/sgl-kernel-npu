@@ -565,6 +565,21 @@ Buffer::intranode_combine(const torch::Tensor &x, const torch::Tensor &topk_idx,
     EP_HOST_ASSERT(x.dim() == 2 and x.is_contiguous());
     at::Tensor recv_x = x;
     auto topk_idx_int32 = topk_idx.to(at::kInt);
+    // A normal three-word-per-slot tensor never has this count of words.
+    // Select only a compatible private FLR1 pair; never peek at device data.
+    const bool flr1 = src_idx.numel()==131072;
+    if (flr1) {
+        TORCH_CHECK(src_idx.dim()==1 && src_idx.is_contiguous() && src_idx.scalar_type()==at::kInt &&
+                    src_idx.device()==x.device() && x.size(0)==65536 && x.size(1)==4096 &&
+                    x.scalar_type()==at::kBFloat16 && num_ranks==8 && topk_idx.dim()==2 &&
+                    topk_idx.size(0)==1024 && topk_idx.size(1)==8 && topk_idx.is_contiguous() &&
+                    topk_idx.device()==x.device() && topk_weights.has_value() &&
+                    topk_weights->sizes()==topk_idx.sizes() && topk_weights->scalar_type()==at::kFloat &&
+                    topk_weights->device()==x.device() && topk_weights->is_contiguous() &&
+                    send_head.device()==x.device() && send_head.is_contiguous() &&
+                    send_head.scalar_type()==at::kInt && send_head.numel()==288 &&
+                    !combine_send_cost_stats.has_value(), "FLR1 Combine buffer/shape/metadata mismatch");
+    }
     at::Tensor token_src_info = src_idx;
     at::Tensor ep_send_counts = send_head;
     auto device = x.device();
@@ -608,6 +623,10 @@ Buffer::intranode_combine(const torch::Tensor &x, const torch::Tensor &topk_idx,
 
     int32_t round = this->combine_enable_long_seq ? this->round : 1;
     int32_t per_round_tokens = this->combine_enable_long_seq ? this->per_round_tokens : MAX_TOKENS_PER_ROUND;
+    if (flr1) {
+        TORCH_CHECK(real_max_bs==1024 && round==1, "FLR1 requires live single-round 1024 rows");
+        per_round_tokens = int32_t(0x46520400);
+    }
     EXEC_NPU_CMD(aclnnCamMoeCombineNormal, recv_x, token_src_info, ep_send_counts, expert_scales, topk_idx_int32,
                  tp_send_counts, hcom_ep_name, num_ranks, rank, hcom_ep_name, tp_world_size, tp_rankId,
                  moe_expert_number, real_max_bs, round, per_round_tokens, combined_x, combine_send_cost_stats_out);

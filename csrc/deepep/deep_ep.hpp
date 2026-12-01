@@ -72,6 +72,16 @@ public:
         const at::Tensor &num_tokens_per_expert, int64_t max_tokens_per_rank,
         const std::optional<at::Tensor> &send_token_indices, bool fused_decode);
 
+    std::vector<at::Tensor> intranode_dispatch_device_counts_flr1(
+    const at::Tensor &x, const at::Tensor &topk_idx,
+    const at::Tensor &num_tokens_per_expert, int64_t max_tokens_per_rank,
+    const at::Tensor &slot_weights, const std::optional<at::Tensor> &send_token_indices);
+    std::vector<at::Tensor> dispatch_with_optional_flr1(
+    const at::Tensor &x, const at::Tensor &topk_idx,
+    const at::Tensor &num_tokens_per_expert, int64_t max_tokens_per_rank,
+    const std::optional<at::Tensor> &send_token_indices, bool fused_decode,
+    const std::optional<at::Tensor> &flr_weights);
+
     std::vector<at::Tensor> intranode_dispatch_device_counts(
         const at::Tensor &x, const at::Tensor &topk_idx,
         const at::Tensor &num_tokens_per_expert, int64_t max_tokens_per_rank,

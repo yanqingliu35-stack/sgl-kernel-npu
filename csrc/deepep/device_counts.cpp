@@ -15,7 +15,7 @@ std::vector<at::Tensor> Buffer::intranode_dispatch_fused_decode(
     TORCH_CHECK(num_ranks == 8 && round == 1, "fused decode requires EP8, one round");
     TORCH_CHECK(x.dim() == 2 && x.size(0) >= 1 && x.size(0) <= 4 && x.size(1) == 4096 &&
                 x.is_contiguous() && x.scalar_type() == at::kBFloat16, "invalid fused decode input");
-    const int64_t n = x.size(0);
+    const int64_t n = x.size(0), experts = 288;
     TORCH_CHECK(n <= per_round_tokens && ids.dim() == 2 && ids.size(0) == n && ids.size(1) == 8 &&
                 ids.is_contiguous() && ids.scalar_type() == at::kInt && ids.device() == x.device(),
                 "invalid fused decode Top8 IDs");
@@ -60,6 +60,28 @@ std::vector<at::Tensor> Buffer::dispatch_device_counts_impl(
     const at::Tensor &num_tokens_per_expert, int64_t max_tokens_per_rank,
     const std::optional<at::Tensor> &send_token_indices, bool fused_decode)
 {
+    return dispatch_with_optional_flr1(x, topk_idx, num_tokens_per_expert, max_tokens_per_rank, send_token_indices, fused_decode, std::nullopt);
+}
+
+std::vector<at::Tensor> Buffer::intranode_dispatch_device_counts_flr1(
+    const at::Tensor &x, const at::Tensor &topk_idx,
+    const at::Tensor &num_tokens_per_expert, int64_t max_tokens_per_rank,
+    const at::Tensor &slot_weights, const std::optional<at::Tensor> &send_token_indices)
+{
+    TORCH_CHECK(num_ranks==8 && round==1 && max_tokens_per_rank==1024 &&
+                x.dim()==2 && x.size(0)==1024 && x.size(1)==4096 &&
+                slot_weights.scalar_type()==at::kFloat && slot_weights.device()==x.device() &&
+                slot_weights.dim()==2 && slot_weights.size(0)==1024 && slot_weights.size(1)==8 &&
+                slot_weights.is_contiguous(), "FLR1 requires an 8K native batch and the actual contiguous FP32 slot weights");
+    return dispatch_with_optional_flr1(x, topk_idx, num_tokens_per_expert, max_tokens_per_rank, send_token_indices, false, slot_weights);
+}
+
+std::vector<at::Tensor> Buffer::dispatch_with_optional_flr1(
+    const at::Tensor &x, const at::Tensor &topk_idx,
+    const at::Tensor &num_tokens_per_expert, int64_t max_tokens_per_rank,
+    const std::optional<at::Tensor> &send_token_indices, bool fused_decode,
+    const std::optional<at::Tensor> &flr_weights)
+{
     // Caller must provide the SAME bound on every rank, >= each rank's rows.
     // GLM's DeepEP prepare path pads to equal TP8 slices before routing.
     // Restrict this first implementation to one round and the tested A2 shape.
@@ -73,8 +95,8 @@ std::vector<at::Tensor> Buffer::dispatch_device_counts_impl(
     if (!fused_decode) TORCH_CHECK(num_tokens_per_expert.scalar_type() == at::kInt && num_tokens_per_expert.is_contiguous()
                 && num_tokens_per_expert.device() == x.device(), "invalid layout counts");
     TORCH_CHECK(max_tokens_per_rank >= x.size(0) && max_tokens_per_rank > 0
-                && max_tokens_per_rank <= 512 && max_tokens_per_rank <= per_round_tokens,
-                "device-count path supports a shared rank bound in [1,512]");
+                && max_tokens_per_rank <= 1024 && max_tokens_per_rank <= per_round_tokens,
+                "device-count path supports a shared rank bound in [1,1024]");
     const int64_t experts = fused_decode ? 288 : num_tokens_per_expert.numel();
     TORCH_CHECK(experts == 288 && topk_idx.size(1) == 8 && x.size(1) == 4096,
                 "device-count path currently tested only for GLM 288 experts, top8, hidden4096");
@@ -129,15 +151,26 @@ std::vector<at::Tensor> Buffer::dispatch_device_counts_impl(
     real_max_bs = max_tokens_per_rank;
     const int64_t tp_size = 1, tp_rank = 0, quant_mode = 2;
     const int64_t global_bs = max_tokens_per_rank * num_ranks;
+    // This private single-round D never consumes the round-within-source
+    // offset. Notify above gets the original output; only this actual D input
+    // is reinterpreted. No concatenation, copy, sorting or pointer marshalling.
+    const int32_t dispatch_attr = flr_weights.has_value() ? int32_t(0x46520400) : per_round_tokens;
+    at::Tensor final_input = round_offset;
+    if (flr_weights.has_value()) {
+        final_input = flr_weights->view(at::kInt).view({8192});
+        TORCH_CHECK(final_input.data_ptr()==flr_weights->data_ptr(),
+                    "FLR1 weight input must be a storage alias");
+    }
     EXEC_NPU_CMD(aclnnCamMoeDispatchNormal, x, ids, send_offset, send_indices,
-                 recv_offset, recv_count, expert_offset, source_offset, round_offset,
+                 recv_offset, recv_count, expert_offset, source_offset, final_input,
                  group_name, num_ranks, rank, group_name, tp_size, tp_rank, experts,
-                 quant_mode, real_max_bs, global_bs, round, per_round_tokens,
+                 quant_mode, real_max_bs, global_bs, round, dispatch_attr,
                  recv_x, scales, src_idx, wait_stats);
 
     // Notify already computed start offsets. This is vector add + cast, no
     // Cumsum or CPU transfer. INT64 cumulative offsets are required by GMM1.
     if (!fused_decode) end_offsets = (expert_offset + expert_counts).to(at::kLong);
+    if (flr_weights.has_value()) src_idx = src_idx.narrow(0, 0, 131072);
     return {recv_x, scales, end_offsets, src_idx, recv_count.view({experts}), total_recv};
 }
 
